@@ -164,7 +164,9 @@ _clip_help='clip — буфер обмена через VPS
 Файлы:
   clipls                     список файлов с датой и размером
   clipget <name> [dir]       скачать файл (dir по умолчанию: текущая)
-  clipput <file>             залить файл в буфер
+  clipget last [dir]         скачать последний залитый файл
+  clipput <file>...          залить один или несколько файлов
+  clipput <dir>...           каталог упаковывается в <dir>.tar.gz
   clip prune [N] [-y]        оставить N последних файлов (по умолчанию 10)
 
 Серверы:
@@ -303,6 +305,14 @@ clipget() {
   case "${1:-}" in -h|--help|"") cliphelp; return ;; esac
   _clip_load || return 1
   local name="$1" dest="${2:-.}"
+  if [ "$name" = "last" ]; then
+    # /files.txt отсортирован от новых к старым, «размер  имя»; в именах нет
+    # пробелов — сервер прогоняет их через secure_filename
+    name=$(curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" \
+                "https://$CLIP_HOST/files.txt") || return 1
+    name=$(printf '%s\n' "$name" | awk 'NR==1{print $2}')
+    [ -n "$name" ] || { echo "clip: на сервере нет файлов" >&2; return 1; }
+  fi
   mkdir -p "$dest"
   curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" -o "$dest/$name" \
     "https://$CLIP_HOST/file/$name" && echo "→ $dest/$name"
@@ -311,8 +321,23 @@ clipget() {
 clipput() {
   case "${1:-}" in -h|--help|"") cliphelp; return ;; esac
   _clip_load || return 1
-  curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" -F "file=@$1" "https://$CLIP_HOST/upload"
-  echo
+  local src abs base rc=0
+  for src in "$@"; do
+    if [ -d "$src" ]; then
+      # каталог → <имя>.tar.gz на лету, без временного файла
+      abs=$(cd "$src" && pwd) || { rc=1; continue; }
+      base=$(basename "$abs"); [ "$base" = "/" ] && base=root
+      # COPYFILE_DISABLE — чтобы macOS tar не добавлял ._-файлы с xattr
+      COPYFILE_DISABLE=1 tar -czf - -C "$(dirname "$abs")" "$base" |
+        curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" \
+             -F "file=@-;filename=$base.tar.gz" "https://$CLIP_HOST/upload" || rc=1
+    else
+      curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" -F "file=@$src" \
+           "https://$CLIP_HOST/upload" || rc=1
+    fi
+    echo
+  done
+  return $rc
 }
 EOF
 echo "$MARK_END" >> "$RC"
