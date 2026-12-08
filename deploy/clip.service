@@ -1,0 +1,18 @@
+[Unit]
+Description=Clip clipboard and file storage
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=clip
+StateDirectoryMode=0700
+Environment=CLIP_BIND=0.0.0.0:8443
+EnvironmentFile=/etc/clip/clip.env
+LoadCredential=clip.key:/etc/ssl/private/clip.key
+WorkingDirectory=/opt/clip
+ExecStart=/opt/clip/venv/bin/gunicorn --bind ${CLIP_BIND} --timeout 600 --certfile /etc/ssl/certs/clip.crt --keyfile ${CREDENTIALS_DIRECTORY}/clip.key app:app
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

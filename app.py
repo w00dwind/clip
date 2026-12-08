@@ -1,25 +1,40 @@
+import mimetypes
 import os
 import time
 from pathlib import Path
-from flask import Flask, request, abort, send_from_directory, jsonify, make_response, redirect
+
+from flask import (
+    Flask,
+    abort,
+    jsonify,
+    make_response,
+    redirect,
+    request,
+    send_from_directory,
+)
 from werkzeug.utils import secure_filename
-import mimetypes
 
 TOKEN = os.environ["CLIP_TOKEN"]
 DATA = Path(os.environ.get("CLIP_DATA", "/var/lib/clip"))
 TEXT_FILE = DATA / "clip.txt"
 FILES_DIR = DATA / "files"
-MAX_MB = 64
+MAX_MB = 512
 # автоочистка после загрузки: файл удаляется, если он не входит в KEEP самых
 # новых И старше KEEP_DAYS дней. CLIP_KEEP=0 — автоочистка выключена.
 KEEP = int(os.environ.get("CLIP_KEEP", "10"))
 KEEP_DAYS = float(os.environ.get("CLIP_KEEP_DAYS", "7"))
 
 SAFE_INLINE_MIME = {
-    "image/png", "image/jpeg", "image/gif", "image/webp",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
     "application/pdf",
-    "audio/mpeg", "audio/ogg", "audio/wav",
-    "video/mp4", "video/webm",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+    "video/mp4",
+    "video/webm",
 }
 
 DATA.mkdir(parents=True, exist_ok=True)
@@ -31,10 +46,12 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 
 
 def authed():
-    return (request.cookies.get("token") == TOKEN
-            or request.headers.get("X-Token") == TOKEN
-            or request.args.get("t") == TOKEN
-            or request.form.get("token") == TOKEN)
+    return (
+        request.cookies.get("token") == TOKEN
+        or request.headers.get("X-Token") == TOKEN
+        or request.args.get("t") == TOKEN
+        or request.form.get("token") == TOKEN
+    )
 
 
 def need_auth():
@@ -43,8 +60,10 @@ def need_auth():
 
 
 def prune(keep, min_age_days=0, dry=False):
-    files = sorted((p for p in FILES_DIR.iterdir() if p.is_file()),
-                   key=lambda x: -x.stat().st_mtime)
+    files = sorted(
+        (p for p in FILES_DIR.iterdir() if p.is_file()),
+        key=lambda x: -x.stat().st_mtime,
+    )
     cutoff = time.time() - min_age_days * 86400
     out = []
     for p in files[keep:]:
@@ -244,12 +263,15 @@ def home():
     if not authed():
         return LOGIN, 200, {"Content-Type": "text/html; charset=utf-8"}
     import html as h
+
     text = TEXT_FILE.read_text(errors="replace")
     files_count = sum(1 for _ in FILES_DIR.iterdir())
     meta = f"{len(text)} chars · {files_count} files"
-    body = (PAGE.replace("__TEXT__", h.escape(text))
-                .replace("__META__", h.escape(meta))
-                .replace("__MAX__", str(MAX_MB)))
+    body = (
+        PAGE.replace("__TEXT__", h.escape(text))
+        .replace("__META__", h.escape(meta))
+        .replace("__MAX__", str(MAX_MB))
+    )
     return body, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
@@ -258,8 +280,14 @@ def login():
     if request.form.get("token") != TOKEN:
         return LOGIN, 403, {"Content-Type": "text/html; charset=utf-8"}
     r = make_response(redirect("/"))
-    r.set_cookie("token", TOKEN, max_age=60*60*24*30,
-                 httponly=True, samesite="Lax", secure=True)
+    r.set_cookie(
+        "token",
+        TOKEN,
+        max_age=60 * 60 * 24 * 30,
+        httponly=True,
+        samesite="Lax",
+        secure=True,
+    )
     return r
 
 
@@ -274,8 +302,11 @@ def save():
 @app.get("/raw")
 def raw_get():
     need_auth()
-    return TEXT_FILE.read_text(errors="replace"), 200, \
-           {"Content-Type": "text/plain; charset=utf-8"}
+    return (
+        TEXT_FILE.read_text(errors="replace"),
+        200,
+        {"Content-Type": "text/plain; charset=utf-8"},
+    )
 
 
 @app.put("/raw")
@@ -291,9 +322,15 @@ def files_list():
     out = []
     for p in sorted(FILES_DIR.iterdir(), key=lambda x: -x.stat().st_mtime):
         if p.is_file():
-            out.append({"name": p.name, "size": p.stat().st_size,
-                        "mtime": int(p.stat().st_mtime)})
+            out.append(
+                {
+                    "name": p.name,
+                    "size": p.stat().st_size,
+                    "mtime": int(p.stat().st_mtime),
+                }
+            )
     return jsonify(out)
+
 
 @app.get("/files.txt")
 def files_txt():
@@ -303,6 +340,7 @@ def files_txt():
         if p.is_file():
             rows.append(f"{p.stat().st_size:>10}  {p.name}")
     return "\n".join(rows) + "\n", 200, {"Content-Type": "text/plain; charset=utf-8"}
+
 
 @app.post("/upload")
 def upload():
@@ -353,8 +391,6 @@ def file_get(name):
         "media-src 'self'; style-src 'unsafe-inline'"
     )
     return resp
-
-
 
 
 @app.delete("/file/<path:name>")

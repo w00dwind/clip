@@ -7,6 +7,7 @@
 #   ./install-clip-client.sh --rc ~/.config/myrc   # произвольный файл
 #   ./install-clip-client.sh --name aeza           # имя профиля сервера
 #   CLIP_HOST=... CLIP_TOKEN=... CLIP_NAME=... ./install-clip-client.sh
+#   CLIP_CA_CERT=/path/to/server.pem sh client.sh  # доверенный сертификат профиля
 #   ./install-clip-client.sh --uninstall
 #
 # Повторный запуск с другим CLIP_HOST добавляет ещё один профиль;
@@ -15,9 +16,8 @@
 set -eu
 
 DEFAULT_HOST="aeza.frn.dedyn.io:8443"
-# ponytail: сервер отдаёт валидный Let's Encrypt сертификат — проверка включена.
-# Если ставишь по IP или на self-signed: CLIP_TLS="-k" sh client.sh
 CLIP_TLS="${CLIP_TLS-}"
+CLIP_CA_CERT="${CLIP_CA_CERT-}"
 SHELL_HINT=""
 RC=""
 NAME="${CLIP_NAME:-}"
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
     --name)  NAME="$2"; shift 2 ;;
     --uninstall) UNINSTALL="yes"; shift ;;
     -h|--help)
-      sed -n '2,13p' "$0"; exit 0 ;;
+      sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
   esac
 done
@@ -123,10 +123,21 @@ fi
 [ -z "$TOKEN" ] && { echo "error: пустой токен" >&2; exit 1; }
 
 # ---- проверка соединения ----
+if [ -n "$CLIP_CA_CERT" ]; then
+  [ -r "$CLIP_CA_CERT" ] || { echo "error: сертификат недоступен: $CLIP_CA_CERT" >&2; exit 1; }
+  set -- --cacert "$CLIP_CA_CERT"
+else
+  set -- ${CLIP_TLS:+"$CLIP_TLS"}
+fi
 echo "shell: $SH | файл: $RC | профиль: $NAME"
 echo "проверяю https://$HOST/raw ..."
-code=$(curl $CLIP_TLS -sS -o /dev/null -w '%{http_code}' \
-            -H "X-Token: $TOKEN" "https://$HOST/raw" || true)
+curl_rc=0
+code=$(curl "$@" -sS -o /dev/null -w '%{http_code}' \
+            -H "X-Token: $TOKEN" "https://$HOST/raw") || curl_rc=$?
+if [ "$curl_rc" -eq 60 ]; then
+  echo "✗ сертификат не прошёл проверку. Для самоподписанного сертификата укажи CLIP_CA_CERT." >&2
+  exit 1
+fi
 case "$code" in
   200) echo "✓ сервер отвечает, токен подходит" ;;
   403) echo "✗ 403 — токен не подходит"; exit 1 ;;
@@ -137,6 +148,15 @@ esac
 # ---- записать профиль и сделать его активным ----
 mkdir -p "$CFG"
 chmod 700 "$CFG"
+if [ -n "$CLIP_CA_CERT" ]; then
+  mkdir -p "$CFG/certs"
+  cert_tmp=$(mktemp "$CFG/certs/$NAME.XXXXXX")
+  if ! cat "$CLIP_CA_CERT" > "$cert_tmp" || ! mv "$cert_tmp" "$CFG/certs/$NAME.pem"; then
+    rm -f "$cert_tmp"
+    exit 1
+  fi
+  CLIP_TLS="ca:$NAME.pem"
+fi
 touch "$CFG/hosts"
 chmod 600 "$CFG/hosts"
 awk -v n="$NAME" '$1 != n' "$CFG/hosts" > "$CFG/hosts.tmp"
@@ -193,9 +213,18 @@ _clip_load() {
   return 1
 }
 
+_clip_curl() {
+  local tls="$1" cfg="${CLIP_CONFIG:-$HOME/.config/clip}"
+  shift
+  case "$tls" in
+    ca:*) curl --cacert "$cfg/certs/${tls#ca:}" "$@" ;;
+    *)    curl ${tls:+"$tls"} "$@" ;;
+  esac
+}
+
 _clip_ping() {  # _clip_ping <host> <token> [tls] → строка состояния
   local code
-  code=$(curl ${3:-} -s -o /dev/null --max-time 3 -w '%{http_code}' \
+  code=$(_clip_curl "${3:-}" -s -o /dev/null --max-time 3 -w '%{http_code}' \
               -H "X-Token: $2" "https://$1/raw" </dev/null)
   case "$code" in
     200) echo "✓ доступен" ;;
@@ -250,7 +279,7 @@ _clip_prune() {
   done
   _clip_load || return 1
   if [ -z "$yes" ]; then
-    resp=$(curl $CLIP_TLS -fsS -X POST -H "X-Token: $CLIP_TOKEN" \
+    resp=$(_clip_curl "$CLIP_TLS" -fsS -X POST -H "X-Token: $CLIP_TOKEN" \
                 "https://$CLIP_HOST/prune?keep=$keep&dry=1") || return 1
     [ "$resp" = "[]" ] && { echo "нечего удалять (файлов не больше $keep)"; return 0; }
     echo "будут удалены с $CLIP_HOST:"
@@ -259,7 +288,7 @@ _clip_prune() {
     read -r ans
     case "$ans" in y|Y|д|Д) ;; *) echo "отмена"; return 0 ;; esac
   fi
-  resp=$(curl $CLIP_TLS -fsS -X POST -H "X-Token: $CLIP_TOKEN" \
+  resp=$(_clip_curl "$CLIP_TLS" -fsS -X POST -H "X-Token: $CLIP_TOKEN" \
               "https://$CLIP_HOST/prune?keep=$keep") || return 1
   echo "удалено:"
   _clip_fmt "$resp"
@@ -278,17 +307,18 @@ clip() {
     prune)  shift; _clip_prune "$@"; return ;;
   esac
   _clip_load || return 1
-  curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/raw"; echo
+  _clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/raw" || return
+  echo
 }
 
 clipw() {
   case "${1:-}" in -h|--help) cliphelp; return ;; esac
   _clip_load || return 1
   if [ $# -gt 0 ]; then
-    printf '%s' "$*" | curl $CLIP_TLS -fsS -X PUT --data-binary @- \
+    printf '%s' "$*" | _clip_curl "$CLIP_TLS" -fsS -X PUT --data-binary @- \
       -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/raw"
   else
-    curl $CLIP_TLS -fsS -X PUT --data-binary @- \
+    _clip_curl "$CLIP_TLS" -fsS -X PUT --data-binary @- \
       -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/raw"
   fi
 }
@@ -297,7 +327,7 @@ clipls() {
   case "${1:-}" in -h|--help) cliphelp; return ;; esac
   _clip_load || return 1
   local resp
-  resp=$(curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/files") || return 1
+  resp=$(_clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" "https://$CLIP_HOST/files") || return 1
   _clip_fmt "$resp"
 }
 
@@ -308,13 +338,13 @@ clipget() {
   if [ "$name" = "last" ]; then
     # /files.txt отсортирован от новых к старым, «размер  имя»; в именах нет
     # пробелов — сервер прогоняет их через secure_filename
-    name=$(curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" \
+    name=$(_clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" \
                 "https://$CLIP_HOST/files.txt") || return 1
     name=$(printf '%s\n' "$name" | awk 'NR==1{print $2}')
     [ -n "$name" ] || { echo "clip: на сервере нет файлов" >&2; return 1; }
   fi
   mkdir -p "$dest"
-  curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" -o "$dest/$name" \
+  _clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" -o "$dest/$name" \
     "https://$CLIP_HOST/file/$name" && echo "→ $dest/$name"
 }
 
@@ -329,10 +359,10 @@ clipput() {
       base=$(basename "$abs"); [ "$base" = "/" ] && base=root
       # COPYFILE_DISABLE — чтобы macOS tar не добавлял ._-файлы с xattr
       COPYFILE_DISABLE=1 tar -czf - -C "$(dirname "$abs")" "$base" |
-        curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" \
+        _clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" \
              -F "file=@-;filename=$base.tar.gz" "https://$CLIP_HOST/upload" || rc=1
     else
-      curl $CLIP_TLS -fsS -H "X-Token: $CLIP_TOKEN" -F "file=@$src" \
+      _clip_curl "$CLIP_TLS" -fsS -H "X-Token: $CLIP_TOKEN" -F "file=@$src" \
            "https://$CLIP_HOST/upload" || rc=1
     fi
     echo
